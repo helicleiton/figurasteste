@@ -104,12 +104,13 @@ const CFG = {
   pinchOn: 0.30,
   pinchOff: 0.42,       // maior que pinchOn: evita que a pinça fique "piscando"
   releaseRewindMs: 80,  // ao soltar, usa a posição de 80 ms antes (a mão abrindo desloca o ponto)
-  lostHandMs: 300,      // tolerância quando o rastreamento perde a mão por instantes
+  lostHandMs: 400,      // tolerância quando o rastreamento perde a mão por instantes
   armMs: 350,           // corda recém-criada não toca enquanto os dedos se abrem
   cooldownMs: 80,       // por dedo/corda
   minSpeed: 0.12,       // diagonais de tela por segundo; abaixo disso é só tremor
   maxSpeed: 2.6,        // velocidade que corresponde ao volume máximo
   maxStrings: 32,
+  maxLeadMs: 60,        // antecipação do dedo, para compensar câmera + rastreamento + áudio (0 desliga)
 };
 
 /* 24 notas: C D Eb G Ab, de C2 até G6 */
@@ -220,6 +221,13 @@ class KarplusStrong extends AudioWorkletProcessor {
       v.quiet = peak < 2e-5 && !pending ? v.quiet + 1 : 0;
       if (v.quiet > 40) this.voices.delete(id);
     }
+    // Limitador suave sem atraso: linear até 0.5, depois satura em 1
+    for (const ch of R === L ? [L] : [L, R]) {
+      for (let i = 0; i < ch.length; i++) {
+        const a = Math.abs(ch[i]);
+        if (a > 0.5) ch[i] = Math.sign(ch[i]) * (0.5 + 0.5 * Math.tanh((a - 0.5) * 2));
+      }
+    }
     return true;
   }
 }
@@ -230,7 +238,9 @@ let audio = null, synth = null;
 
 async function initAudio() {
   if (audio) return;
-  const ac = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+  // iPhone: sem isto, a chave de silencioso corta o som
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch { /* opcional */ }
+  const ac = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 0 });
   ac.resume(); // precisa ser chamado ainda dentro do toque do usuário
   if (!ac.audioWorklet) throw new Error('worklet');
   const url = URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' }));
@@ -238,8 +248,8 @@ async function initAudio() {
   URL.revokeObjectURL(url);
 
   synth = new AudioWorkletNode(ac, 'karplus-strong', { numberOfInputs: 0, outputChannelCount: [2] });
-  const master = new GainNode(ac, { gain: 0.9 });
-  const limiter = new DynamicsCompressorNode(ac, { threshold: -10, knee: 8, ratio: 10, attack: 0.002, release: 0.18 });
+  // Sem DynamicsCompressorNode: ele atrasa o som ~6 ms. A limitação é feita no próprio worklet.
+  const master = new GainNode(ac, { gain: 0.8 });
 
   // Ambiência curta, com resposta ao impulso gerada por código
   const len = Math.floor(ac.sampleRate * 1.4), ir = ac.createBuffer(2, len, ac.sampleRate);
@@ -254,30 +264,329 @@ async function initAudio() {
   const room = new ConvolverNode(ac, { buffer: ir }), wet = new GainNode(ac, { gain: 0.22 });
   synth.connect(master);
   synth.connect(room).connect(wet).connect(master);
-  master.connect(limiter).connect(ac.destination);
+  master.connect(ac.destination);
   audio = ac;
 }
 
 /* ============================================================
    3. CÂMERA E RASTREAMENTO
    ============================================================ */
-let landmarker = null, landmarkerPromise = null;
+/*
+  Dois Workers, um por mão, fora da thread que desenha e toca. Cada um só segue a própria mão,
+  então não repete a busca pela imagem inteira a cada quadro, que é a parte mais cara.
+  - o modelo baixa, compila e aquece enquanto a tela inicial está aberta;
+  - GPU e CPU são cronometradas neste aparelho e a mais rápida é usada (a escolha é lembrada);
+  - só o quadro mais novo da câmera é processado, sem fila.
+  Se o navegador não suportar, tudo roda na thread principal.
+*/
+const WORKER = `
+let id = 0, hl = null, reader = null, lastTs = 0;
+let tracking = false, other = null, reset = false; // other: caixa da mão seguida pelo outro worker
+const abs = () => performance.timeOrigin + performance.now();
+const scratch = new OffscreenCanvas(640, 480), g = scratch.getContext('2d', { willReadFrequently: true });
 
-function loadLandmarker() {
-  return landmarkerPromise ??= (async () => {
-    const { FilesetResolver, HandLandmarker } = await import(`${MP_BASE}/vision_bundle.mjs`);
-    const files = await FilesetResolver.forVisionTasks(`${MP_BASE}/wasm`);
-    const create = (delegate) => HandLandmarker.createFromOptions(files, {
-      baseOptions: { modelAssetPath: MODEL_URL, delegate },
-      runningMode: 'VIDEO',
-      numHands: 2,
-      minHandDetectionConfidence: 0.5,
-      minHandPresenceConfidence: 0.5,
-      minTrackingConfidence: 0.5,
+// Mão desenhada, só para cronometrar o modelo com algo que ele reconheça
+function drawTestHand() {
+  g.fillStyle = '#5b6470'; g.fillRect(0, 0, 640, 480);
+  g.lineCap = g.lineJoin = 'round';
+  const line = (w, c, ...p) => { g.lineWidth = w; g.strokeStyle = c; g.beginPath(); g.moveTo(p[0], p[1]);
+    for (let i = 2; i < p.length; i += 2) g.lineTo(p[i], p[i + 1]); g.stroke(); };
+  for (const [d, c] of [[6, '#a8714f'], [0, '#e3ab88']]) {
+    line(74 + d, c, 320, 480, 320, 400);
+    g.fillStyle = c; g.beginPath(); g.ellipse(322, 330, 68 + d / 2, 76 + d / 2, 0, 0, 7); g.fill();
+    line(30 + d, c, 276, 290, 262, 200, 256, 140);
+    line(32 + d, c, 308, 276, 304, 180, 302, 112);
+    line(30 + d, c, 342, 280, 350, 190, 354, 130);
+    line(25 + d, c, 372, 298, 392, 226, 402, 176);
+    line(34 + d, c, 280, 370, 224, 322, 188, 268);
+  }
+}
+
+async function init({ base, model, prefer, hand }) {
+  id = hand;
+  const { FilesetResolver, HandLandmarker } = await import(base + '/vision_bundle.mjs');
+  const files = await FilesetResolver.forVisionTasks(base + '/wasm');
+  const data = new Uint8Array(await (await fetch(model)).arrayBuffer());
+  drawTestHand();
+
+  const build = async (delegate) => {
+    const t = await HandLandmarker.createFromOptions(files, {
+      canvas: new OffscreenCanvas(1, 1),
+      baseOptions: { modelAssetBuffer: data.slice(), delegate },
+      runningMode: 'VIDEO', numHands: 1,
+      minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5,
     });
-    try { landmarker = await create('GPU'); }
-    catch (e) { console.warn('GPU indisponível, usando CPU', e); landmarker = await create('CPU'); }
-  })().catch((e) => { landmarkerPromise = null; throw Object.assign(e, { stage: 'tracker' }); });
+    const times = [];
+    let seen = 0;
+    for (let i = 0; i < 12; i++) {
+      const t0 = performance.now();
+      seen += t.detectForVideo(scratch, stamp()).landmarks.length;
+      times.push(performance.now() - t0);
+    }
+    return { t, delegate, seen, ms: times.slice(5).sort((a, b) => a - b)[3] }; // descarta o aquecimento
+  };
+  const attempt = (d) => build(d).catch(() => null);
+
+  let best = await attempt(prefer || 'GPU');
+  if (!best || (!prefer && best.ms > 8)) {
+    const next = await attempt(best || prefer !== 'CPU' ? 'CPU' : 'GPU');
+    if (next && (!best || next.ms < best.ms)) { best?.t.close(); best = next; }
+    else next?.t.close();
+  }
+  if (!best) throw new Error('no delegate');
+  hl = best.t;
+  tracking = true; reset = true; // esquece a mão desenhada
+  postMessage({ type: 'ready', delegate: best.delegate, ms: best.ms, seen: best.seen });
+}
+
+// O MediaPipe exige tempos sempre crescentes
+function stamp() { return lastTs = Math.max(lastTs + 1, performance.now()); }
+
+function detect(image, frameTime, t0) {
+  let pts = null;
+  try {
+    let input = image;
+    if (reset) {
+      // Um quadro vazio faz o modelo largar a mão que seguia
+      g.fillStyle = '#000'; g.fillRect(0, 0, scratch.width, scratch.height);
+      input = scratch; reset = false;
+    } else if (!tracking) {
+      if (!other && id === 1) return; // a primeira mão é sempre procurada pelo worker 0
+      if (other) {
+        // Procura a segunda mão com a primeira coberta
+        const w = image.displayWidth || image.width, h = image.displayHeight || image.height;
+        if (scratch.width !== w || scratch.height !== h) { scratch.width = w; scratch.height = h; }
+        g.drawImage(image, 0, 0, w, h);
+        g.fillStyle = '#000';
+        g.fillRect(other[0] * w, other[1] * h, (other[2] - other[0]) * w, (other[3] - other[1]) * h);
+        input = scratch;
+      }
+    }
+    const lm = hl.detectForVideo(input, stamp()).landmarks[0];
+    tracking = !!lm;
+    if (lm) { pts = new Float32Array(42); lm.forEach((p, i) => { pts[i * 2] = p.x; pts[i * 2 + 1] = p.y; }); }
+  } catch (e) {
+    console.error(e);
+  } finally {
+    image.close();
+    postMessage({ type: 'result', pts, frameTime, t0, ms: abs() - t0 }, pts ? [pts.buffer] : []);
+  }
+}
+
+async function run(readable) {
+  const mine = reader = readable.getReader();
+  let first = true;
+  while (reader === mine) {
+    const { value: frame, done } = await mine.read();
+    if (done) break;
+    if (first) {
+      first = false;
+      postMessage({ type: 'frame', w: frame.displayWidth, h: frame.displayHeight, rotation: frame.rotation, flip: frame.flip });
+    }
+    detect(frame, frame.timestamp / 1000, abs());
+    await new Promise((r) => { gap.port1.onmessage = r; gap.port2.postMessage(0); }); // deixa as mensagens entrarem
+  }
+}
+const gap = new MessageChannel();
+
+onmessage = ({ data }) => {
+  if (data.type === 'init') init(data).catch((e) => postMessage({ type: 'fail', message: String(e) }));
+  else if (data.type === 'stream') run(data.readable);
+  else if (data.type === 'bitmap') detect(data.bitmap, data.frameTime, data.t0);
+  else if (data.type === 'other') other = data.box;
+  else if (data.type === 'reset') reset = true;
+  else if (data.type === 'stop') { reader?.cancel().catch(() => {}); reader = null; }
+};
+`;
+
+const absNow = () => performance.timeOrigin + performance.now();
+let tracker = null, trackerPromise = null; // { workers } ou { landmarker }
+let latency = 0, trackRate = 0;
+
+function store(key, value) {
+  try { return value === undefined ? localStorage.getItem(key) : localStorage.setItem(key, value); }
+  catch { return null; }
+}
+
+function startWorker(hand, prefer) {
+  return new Promise((resolve, reject) => {
+    if (typeof OffscreenCanvas === 'undefined' || typeof createImageBitmap === 'undefined') throw new Error('no worker support');
+    const url = URL.createObjectURL(new Blob([WORKER], { type: 'text/javascript' }));
+    const worker = new Worker(url);
+    const fail = (e) => { clearTimeout(timer); worker.terminate(); reject(e); };
+    const timer = setTimeout(() => fail(new Error('worker timeout')), 45000);
+    worker.onerror = (e) => fail(new Error(e.message));
+    worker.onmessage = ({ data }) => {
+      if (data.type === 'fail') fail(new Error(data.message));
+      if (data.type !== 'ready') return;
+      clearTimeout(timer);
+      worker.onerror = (e) => console.error(e.message);
+      worker.onmessage = (e) => onWorkerMessage(hand, e.data);
+      resolve({ worker, delegate: data.delegate, bench: data });
+    };
+    worker.postMessage({ type: 'init', base: MP_BASE, model: MODEL_URL, prefer, hand });
+  });
+}
+
+async function loadInWorker() {
+  const first = await startWorker(0, store('cordas-delegate'));
+  store('cordas-delegate', first.delegate);
+  try {
+    const second = await startWorker(1, first.delegate);
+    return { workers: [first.worker, second.worker], delegate: first.delegate };
+  } catch (e) { first.worker.terminate(); throw e; }
+}
+
+async function loadOnMain() {
+  const { FilesetResolver, HandLandmarker } = await import(`${MP_BASE}/vision_bundle.mjs`);
+  const files = await FilesetResolver.forVisionTasks(`${MP_BASE}/wasm`);
+  const create = (delegate) => HandLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: MODEL_URL, delegate },
+    runningMode: 'VIDEO', numHands: 2,
+    minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+  });
+  try { return { landmarker: await create('GPU'), delegate: 'GPU' }; }
+  catch { return { landmarker: await create('CPU'), delegate: 'CPU' }; }
+}
+
+function loadTracker() {
+  return trackerPromise ??= loadInWorker()
+    .catch((e) => { console.warn('Worker indisponível, usando a thread principal:', e.message); return loadOnMain(); })
+    .then((t) => { tracker = t; })
+    .catch((e) => { trackerPromise = null; throw Object.assign(e, { stage: 'tracker' }); });
+}
+
+/* ---- Envio de quadros aos workers ---- */
+let feed = 'none';          // 'stream' (direto da câmera) | 'bitmap' | 'main'
+let frameId = 0, frameStamp = 0;            // quadro mais novo do <video>
+const sent = [0, 0], busy = [false, false]; // por worker
+const toWorkers = (msg) => tracker?.workers?.forEach((w) => w.postMessage(msg));
+
+function startFeed() {
+  busy.fill(false);
+  if (!tracker.workers) { feed = 'main'; return; }
+  const track = video.srcObject.getVideoTracks()[0];
+  // Direto da câmera, sem passar pelo <video>. No Android só se o navegador informar a
+  // rotação do quadro; senão a imagem poderia chegar deitada ao modelo.
+  const knowsRotation = typeof VideoFrame !== 'undefined' && 'rotation' in VideoFrame.prototype;
+  if (window.MediaStreamTrackProcessor && (knowsRotation || !/Android/i.test(navigator.userAgent))) {
+    try {
+      const streams = tracker.workers.map(() => new MediaStreamTrackProcessor({ track, maxBufferSize: 1 }).readable);
+      tracker.workers.forEach((w, i) => w.postMessage({ type: 'stream', readable: streams[i] }, [streams[i]]));
+      feed = 'stream';
+      return;
+    } catch (e) { console.warn('Captura direta indisponível', e); }
+  }
+  startBitmapFeed();
+}
+
+function startBitmapFeed() {
+  feed = 'bitmap';
+  const onFrame = (_, meta) => {
+    if (!video.srcObject || feed !== 'bitmap') return;
+    newFrame(meta.mediaTime * 1000);
+    video.requestVideoFrameCallback(onFrame);
+  };
+  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(onFrame);
+  // Sem requestVideoFrameCallback, o laço de desenho verifica os quadros (ver frame())
+}
+
+function newFrame(ms) {
+  frameId++;
+  frameStamp = ms;
+  sendBitmap(0);
+  sendBitmap(1);
+}
+
+let viaCanvas = null;
+async function grabFrame() {
+  if (!viaCanvas) {
+    const bitmap = await createImageBitmap(video);
+    if ((bitmap.width > bitmap.height) === (video.videoWidth > video.videoHeight)) return bitmap;
+    // Celular em pé e quadro deitado: o canvas sempre respeita a rotação do vídeo
+    bitmap.close();
+    viaCanvas = new OffscreenCanvas(1, 1);
+  }
+  viaCanvas.width = video.videoWidth;
+  viaCanvas.height = video.videoHeight;
+  viaCanvas.getContext('2d').drawImage(video, 0, 0);
+  return viaCanvas.transferToImageBitmap();
+}
+
+async function sendBitmap(i) {
+  if (busy[i] || sent[i] === frameId) return;
+  busy[i] = true;
+  sent[i] = frameId;
+  const frameTime = frameStamp, t0 = absNow();
+  try {
+    const bitmap = await grabFrame();
+    tracker.workers[i].postMessage({ type: 'bitmap', bitmap, frameTime, t0 }, [bitmap]);
+  } catch { busy[i] = false; }
+}
+
+const near = (a, b) => [0, 5, 9, 17].every((j) => Math.hypot(a[j].x - b[j].x, a[j].y - b[j].y) < 0.05);
+const latest = [null, null]; // última posição normalizada de cada mão
+
+function onWorkerMessage(i, data) {
+  if (data.type === 'frame') {
+    // Quadro girado ou com proporção diferente do vídeo: troca para o caminho seguro
+    const turned = (data.w > data.h) !== (video.videoWidth > video.videoHeight);
+    if (feed === 'stream' && (data.rotation || data.flip || turned)) {
+      toWorkers({ type: 'stop' });
+      startBitmapFeed();
+    }
+    return;
+  }
+  if (data.type !== 'result') return;
+  busy[i] = false;
+  if (feed === 'bitmap') sendBitmap(i); // já pega o quadro mais novo, sem esperar o próximo desenho
+  if (!running) return;
+
+  const o = 1 - i;
+  const pts = data.pts && Array.from({ length: 21 }, (_, j) => ({ x: data.pts[j * 2], y: data.pts[j * 2 + 1] }));
+  if (pts && latest[o] && near(pts, latest[o])) {
+    // Os dois seguiram a mesma mão: este larga e procura a outra
+    tracker.workers[i].postMessage({ type: 'reset' });
+    latest[i] = null;
+    return;
+  }
+  // Avisa o outro worker onde esta mão está, para ele não pegar a mesma
+  let box = null;
+  if (pts) {
+    const xs = pts.map((p) => p.x), ys = pts.map((p) => p.y);
+    const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+    const mx = (x1 - x0) * 0.2, my = (y1 - y0) * 0.2;
+    box = [x0 - mx, y0 - my, x1 + mx, y1 + my];
+  }
+  if (box || latest[i]) tracker.workers[o].postMessage({ type: 'other', box });
+  latest[i] = pts;
+
+  const now = performance.now();
+  if (pts) {
+    const ms = absNow() - data.t0;
+    measure(hands[i], ms, now);
+    updateHand(i, toScreen(pts), now, data.frameTime);
+  }
+  afterHands(now);
+}
+
+function measure(h, ms, now) {
+  latency += (ms - latency) * 0.12;
+  if (h.alive && now > h.seen) trackRate += (1000 / (now - h.seen) - trackRate) * 0.06;
+}
+
+function detectOnMain() {
+  const t0 = performance.now(), frameTime = video.currentTime * 1000;
+  try {
+    const { landmarks } = tracker.landmarker.detectForVideo(video, t0);
+    onTracked(landmarks, performance.now() - t0, frameTime);
+  } catch (e) { console.error(e); }
+}
+
+function onTracked(landmarks, ms, frameTime) {
+  const now = performance.now();
+  if (landmarks.length) measure(hands[0].alive ? hands[0] : hands[1], ms, now);
+  updateHands(landmarks.map(toScreen), now, frameTime);
 }
 
 async function initCamera() {
@@ -285,7 +594,7 @@ async function initCamera() {
   // Em pé, o Chrome Android já entrega o quadro girado (480x640)
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: false,
-    video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
+    video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 60 } },
   });
   video.srcObject = stream;
   stream.getVideoTracks()[0].addEventListener('ended', () => stop('A câmera foi desconectada. Toque para reconectar.'));
@@ -301,9 +610,10 @@ let strings = [], nextId = 1;
 let stretch = null; // { a, b, hist: [{ t, a, b }] }
 
 const newHand = () => ({
-  alive: false, seen: 0, logAt: 0, pinch: false, pinchPt: { x: 0, y: 0 },
+  alive: false, seen: 0, frameTime: 0, logAt: 0, pinch: false, pinchPt: { x: 0, y: 0 },
   pts: Array.from({ length: 21 }, () => ({ x: 0, y: 0 })),
-  prev: TIPS.map(() => ({ x: 0, y: 0 })),
+  prev: TIPS.map(() => ({ x: 0, y: 0 })), // posição medida no quadro anterior
+  lead: null,                              // posição antecipada no quadro anterior
 });
 const hands = [newHand(), newHand()];
 
@@ -344,46 +654,58 @@ function intersect(p1, p2, a, b) {
 /* ============================================================
    5. INTERAÇÃO
    ============================================================ */
-function updateHands(result, now) {
+/* Coordenadas do modelo -> tela, já espelhadas */
+function toScreen(lm) {
   const c = cover();
-  let found = result.landmarks.map((lm) =>
-    lm.map((p) => ({ x: W - (c.x + p.x * c.w), y: c.y + p.y * c.h }))); // espelhado
+  return lm.map((p) => ({ x: W - (c.x + p.x * c.w), y: c.y + p.y * c.h }));
+}
 
+/* Caminho sem workers: um modelo devolve as duas mãos e é preciso saber qual é qual */
+function updateHands(found, now, frameTime) {
   // O modelo às vezes detecta a mesma mão duas vezes
   if (found.length === 2 && dist(found[0][0], found[1][0]) < 0.03 * diag
                          && dist(found[0][9], found[1][9]) < 0.03 * diag) found.pop();
-
-  // Mantém a identidade de cada mão entre quadros pela distância do pulso
   const cost = (pts, h) => (h.alive ? dist(pts[0], h.pts[0]) : 0.35 * diag);
   const total = (flip) => found.reduce((sum, pts, i) => sum + cost(pts, hands[i ^ flip]), 0);
   const flip = total(1) < total(0) ? 1 : 0;
+  found.forEach((pts, i) => updateHand(i ^ flip, pts, now, frameTime));
+  afterHands(now);
+}
 
-  found.forEach((pts, i) => {
-    const h = hands[i ^ flip];
-    const dt = now - h.seen;
-    const continuous = h.alive && dt < 150;
-    TIPS.forEach((tip, f) => Object.assign(h.prev[f], h.pts[tip]));
-    h.pts = pts;
-    h.seen = now;
-    h.alive = true;
+function updateHand(idx, pts, now, frameTime) {
+  const h = hands[idx];
+  // Intervalo entre quadros da câmera: mais exato que o momento em que o resultado chegou
+  const dt = clamp(frameTime - h.frameTime, 4, 350);
+  const continuous = h.alive && now - h.seen < 350;
+  TIPS.forEach((tip, f) => Object.assign(h.prev[f], h.pts[tip]));
+  h.frameTime = frameTime;
+  h.pts = pts;
+  h.seen = now;
+  h.alive = true;
+  h.lost = false;
 
-    const size = Math.max(dist(pts[0], pts[9]), 1.2 * dist(pts[5], pts[17]), 1);
-    const ratio = dist(pts[4], pts[8]) / size;
-    const pinching = ratio < (h.pinch ? CFG.pinchOff : CFG.pinchOn);
-    if (pinching && !h.pinch) log(`fingers touch, gap ${ratio.toFixed(2)}`, 'pinch', 'pinch');
-    else if (now - h.logAt > 600 && dist(pts[8], h.prev[1]) > 0.004 * diag) {
-      h.logAt = now;
-      log(`index tip ${(pts[8].x / W).toFixed(3)}, ${(pts[8].y / H).toFixed(3)}`, `gap ${ratio.toFixed(2)}`);
-    }
-    h.pinch = pinching;
-    h.pinchPt = { x: (pts[4].x + pts[8].x) / 2, y: (pts[4].y + pts[8].y) / 2 };
+  const size = Math.max(dist(pts[0], pts[9]), 1.2 * dist(pts[5], pts[17]), 1);
+  const ratio = dist(pts[4], pts[8]) / size;
+  const pinching = ratio < (h.pinch ? CFG.pinchOff : CFG.pinchOn);
+  if (pinching && !h.pinch) log(`fingers touch, gap ${ratio.toFixed(2)}`, 'pinch', 'pinch');
+  else if (now - h.logAt > 600 && dist(pts[8], h.prev[1]) > 0.004 * diag) {
+    h.logAt = now;
+    log(`index tip ${(pts[8].x / W).toFixed(3)}, ${(pts[8].y / H).toFixed(3)}`, `gap ${ratio.toFixed(2)}`);
+  }
+  h.pinch = pinching;
+  h.pinchPt = { x: (pts[4].x + pts[8].x) / 2, y: (pts[4].y + pts[8].y) / 2 };
 
-    if (continuous && !stretch) checkPlucks(h, i ^ flip, dt, now);
-  });
+  if (!continuous) h.lead = null;
+  checkPlucks(h, idx, dt, now);
+}
 
+function afterHands(now) {
   for (const h of hands) {
-    if (h.alive && now - h.seen > CFG.lostHandMs) { h.alive = h.pinch = false; h.lost = true; log('hand left the picture', '', 'lost'); }
-    else if (h.alive) h.lost = false;
+    if (h.alive && now - h.seen > CFG.lostHandMs) {
+      h.alive = h.pinch = false;
+      h.lost = true;
+      log('hand left the picture', '', 'lost');
+    }
   }
   updateStretch(now);
 }
@@ -422,22 +744,47 @@ function addString(a, b, now) {
   showHint(strings.length === 1 ? 'Agora passe um dedo pela corda para tocar.' : '');
 }
 
+/* Quanto tempo à frente estimar o dedo: idade do quadro + saída de áudio */
+function leadMs() {
+  const out = (audio.outputLatency || audio.baseLatency || 0) * 1000;
+  return Math.min(CFG.maxLeadMs, 12 + latency + Math.min(out, 20));
+}
+
 function checkPlucks(hand, handIdx, dt, now) {
+  const before = hand.lead, lead = leadMs(), hits = [];
+  hand.lead = TIPS.map((tip, f) => {
+    const p = hand.prev[f], q = hand.pts[tip];
+    if (!before) return { x: q.x, y: q.y };
+    // Só antecipa movimento decidido; devagar, usa a posição medida
+    const speed = dist(p, q) / diag / (dt / 1000);
+    const k = clamp((speed - 0.25) / 0.5, 0, 1) * Math.min(lead / dt, 1.5);
+    return { x: q.x + (q.x - p.x) * k, y: q.y + (q.y - p.y) * k };
+  });
+  if (!before || stretch) return;
+
   TIPS.forEach((tip, f) => {
     const p = hand.prev[f], q = hand.pts[tip], d = dist(p, q);
     const speed = d / diag / (dt / 1000); // independente do FPS e do tamanho da tela
     if (speed < CFG.minSpeed || d > 0.5 * diag) return;
+    const a = before[f], b = hand.lead[f];
+    // Dedo freando: a estimativa recua sozinha. Isso não é um toque.
+    if ((b.x - a.x) * (q.x - p.x) + (b.y - a.y) * (q.y - p.y) <= 0) return;
     const key = handIdx * 5 + f;
     for (const s of strings) {
-      if (now < s.armedAt || now - (s.last[key] ?? -1e9) < CFG.cooldownMs || now - s.lastAny < 25) continue;
-      const hit = intersect(p, q, s.a, s.b);
-      if (!hit) continue;
-      s.last[key] = s.lastAny = now;
-      const v = clamp((speed - CFG.minSpeed) / (CFG.maxSpeed - CFG.minSpeed), 0, 1);
-      // Várias cordas no mesmo quadro soam em sequência, como uma rasgueada
-      play(s, Math.sqrt(v), hit.u, hit.t * Math.min(dt, 30) / 1000, now, d / (dt / 1000));
+      if (now < s.armedAt || now - (s.last[key] ?? -1e9) < CFG.cooldownMs) continue;
+      const hit = intersect(a, b, s.a, s.b);
+      if (hit) hits.push({ s, key, speed, at: hit.u, t: hit.t, px: d / (dt / 1000) });
     }
   });
+
+  // A primeira corda soa já; as outras do mesmo quadro vêm em sequência, como uma rasgueada
+  hits.sort((x, y) => x.t - y.t);
+  for (const { s, key, speed, at, t, px } of hits) {
+    if (now - s.lastAny < 25) continue;
+    s.last[key] = s.lastAny = now;
+    const v = clamp((speed - CFG.minSpeed) / (CFG.maxSpeed - CFG.minSpeed), 0, 1);
+    play(s, Math.sqrt(v), at, (t - hits[0].t) * Math.min(dt, 30) / 1000, now, px);
+  }
 }
 
 function play(s, vel, at, delay, now, pxPerSec) {
@@ -575,7 +922,7 @@ function drawScene(now) {
 
   for (const s of strings) drawString(s, now);
   for (const s of strings) drawLabel(s.note.name, s.a, s.b, 'rgba(244,239,230,.85)');
-  for (const h of hands) if (h.alive && now - h.seen < 120) drawHand(h);
+  for (const h of hands) if (h.alive && now - h.seen < 280) drawHand(h);
   if (stretch) drawStretch();
 }
 
@@ -619,13 +966,15 @@ function showHint(text) {
   if (text) $('hint').textContent = text;
 }
 
-let fps = 0, latency = 0, lastHud = 0;
+let fps = 0, lastHud = 0;
 function drawHud(now) {
   if (now - lastHud < 250) return;
   lastHud = now;
   const n = hands.filter((h) => h.alive).length;
   $('perf').textContent = `${Math.round(fps)} fps  ${Math.round(latency)} ms`;
-  $('stats').textContent = `hands ${n}/2  points ${n * 21}  strings ${strings.length}`;
+  const out = Math.round((audio.outputLatency || audio.baseLatency || 0) * 1000);
+  $('stats').textContent = `hands ${n}/2  points ${n * 21}  strings ${strings.length}\n`
+    + `track ${Math.round(trackRate)}/s ${tracker.delegate}  audio ${out} ms`;
 }
 
 /* ============================================================
@@ -640,16 +989,11 @@ function frame(now) {
   if (!running) { drawIdle(now); return; }
   if (dt > 0 && dt < 1000) fps += (1000 / dt - fps) * 0.08;
 
-  // Só roda o modelo quando a câmera entrega um quadro novo
+  // Com worker, os quadros chegam por fora deste laço
   if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
     lastVideoTime = video.currentTime;
-    const t0 = performance.now();
-    try {
-      const result = landmarker.detectForVideo(video, t0);
-      const ms = performance.now() - t0;
-      latency += (ms - latency) * 0.15;
-      updateHands(result, t0);
-    } catch (e) { console.error(e); }
+    if (feed === 'main') detectOnMain();
+    else if (feed === 'bitmap' && !video.requestVideoFrameCallback) newFrame(lastVideoTime * 1000);
   }
   drawScene(performance.now());
   drawHud(now);
@@ -662,7 +1006,7 @@ function frame(now) {
 /* ============================================================
    9. INÍCIO, PARADA E ERROS
    ============================================================ */
-let wakeLock = null, warmedUp = false;
+let wakeLock = null;
 async function keepAwake() {
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* opcional */ }
 }
@@ -684,6 +1028,8 @@ function stopCamera() {
 
 function stop(message) {
   running = false;
+  toWorkers({ type: 'stop' });
+  feed = 'none';
   stopCamera();
   wakeLock?.release().catch(() => {});
   for (const id of ['hud', 'btnClear', 'hint']) $(id).hidden = true;
@@ -701,24 +1047,28 @@ $('btnStart').addEventListener('click', async () => {
     soundReady.catch(() => {});
     await initCamera();
     btn.textContent = 'Carregando rastreamento…';
-    await Promise.all([soundReady, loadLandmarker()]);
-    if (!warmedUp) {
-      // A primeira detecção compila o modelo na GPU e trava alguns segundos: faz isso já aqui
+    await Promise.all([soundReady, loadTracker()]);
+    if (tracker.landmarker && !tracker.warm) {
+      // Sem worker, a primeira detecção trava alguns segundos: faz isso já aqui
       btn.textContent = 'Preparando… alguns segundos';
-      await new Promise((r) => setTimeout(r, 80)); // deixa o texto aparecer antes
-      landmarker.detectForVideo(video, performance.now());
-      warmedUp = true;
+      await new Promise((r) => setTimeout(r, 80));
+      tracker.landmarker.detectForVideo(video, performance.now());
+      tracker.warm = true;
     }
     if (audio.state !== 'running') audio.resume();
-    hands.forEach((h) => Object.assign(h, { alive: false, pinch: false, lost: false }));
+    hands.forEach((h) => Object.assign(h, { alive: false, pinch: false, lost: false, lead: null }));
     stretch = null;
+    latest.fill(null);
+    toWorkers({ type: 'other', box: null });
     lastVideoTime = -1;
     fps = 30;
     slowSince = performance.now();
     $('start').hidden = true;
     $('hud').hidden = $('btnClear').hidden = false;
     running = true;
+    startFeed();
     log('camera and audio', 'ready');
+    trackRate = latency = 0;
     if (!strings.length) showHint('Faça pinça com as duas mãos, estique e solte.');
     keepAwake();
   } catch (e) {
@@ -733,6 +1083,8 @@ $('btnStart').addEventListener('click', async () => {
 
 $('btnClear').addEventListener('click', clearStrings);
 addEventListener('resize', resize);
+// Ligação ou outro app pode pausar o áudio: o próximo toque na tela religa
+addEventListener('pointerdown', () => { if (running && audio.state !== 'running') audio.resume(); });
 document.addEventListener('visibilitychange', () => {
   if (!running) return;
   if (document.hidden) audio.suspend();
@@ -741,7 +1093,7 @@ document.addEventListener('visibilitychange', () => {
 
 resize();
 requestAnimationFrame(frame);
-loadLandmarker().catch(() => {}); // adianta o download; se falhar, tenta de novo no toque
+loadTracker().catch(() => {}); // adianta o download; se falhar, tenta de novo no toque
 </script>
 </body>
 </html>
