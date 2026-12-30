@@ -330,7 +330,10 @@ async function init({ base, model, prefer, hand }) {
   let best = await attempt(prefer || 'GPU');
   if (!best || (!prefer && best.ms > 8)) {
     const next = await attempt(best || prefer !== 'CPU' ? 'CPU' : 'GPU');
-    if (next && (!best || next.ms < best.ms)) { best?.t.close(); best = next; }
+    // A GPU é uma só para as duas mãos e o desenho da tela; na CPU cada mão usa um núcleo.
+    // Por isso o tempo da GPU conta em dobro.
+    const cost = (x) => x.ms * (x.delegate === 'GPU' ? 2 : 1);
+    if (next && (!best || cost(next) < cost(best))) { best?.t.close(); best = next; }
     else next?.t.close();
   }
   if (!best) throw new Error('no delegate');
@@ -429,8 +432,8 @@ function startWorker(hand, prefer) {
 }
 
 async function loadInWorker() {
-  const first = await startWorker(0, store('cordas-delegate'));
-  store('cordas-delegate', first.delegate);
+  const first = await startWorker(0, store('cordas-delegate-2'));
+  store('cordas-delegate-2', first.delegate);
   try {
     const second = await startWorker(1, first.delegate);
     return { workers: [first.worker, second.worker], delegate: first.delegate };
