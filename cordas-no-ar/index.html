@@ -662,7 +662,7 @@ function frame(now) {
 /* ============================================================
    9. INÍCIO, PARADA E ERROS
    ============================================================ */
-let wakeLock = null;
+let wakeLock = null, warmedUp = false;
 async function keepAwake() {
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* opcional */ }
 }
@@ -702,6 +702,13 @@ $('btnStart').addEventListener('click', async () => {
     await initCamera();
     btn.textContent = 'Carregando rastreamento…';
     await Promise.all([soundReady, loadLandmarker()]);
+    if (!warmedUp) {
+      // A primeira detecção compila o modelo na GPU e trava alguns segundos: faz isso já aqui
+      btn.textContent = 'Preparando… alguns segundos';
+      await new Promise((r) => setTimeout(r, 80)); // deixa o texto aparecer antes
+      landmarker.detectForVideo(video, performance.now());
+      warmedUp = true;
+    }
     if (audio.state !== 'running') audio.resume();
     hands.forEach((h) => Object.assign(h, { alive: false, pinch: false, lost: false }));
     stretch = null;
